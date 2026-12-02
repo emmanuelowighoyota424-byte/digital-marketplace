@@ -26,6 +26,7 @@ $dbPath = isset($dbPath) ? $dbPath : (defined('DB_PATH') ? DB_PATH : '');
                 ?>
                 <a href="wallet.php" class="nav-wallet" title="My Wallet">₦<?php echo number_format($headerBalance, 2); ?></a>
                 <a href="my_orders.php">My Orders</a>
+                <a href="logs.php">Logs Store</a>
                 <a href="profile.php">Profile</a>
                 <a href="logout.php">Logout</a>
             <?php else: ?>

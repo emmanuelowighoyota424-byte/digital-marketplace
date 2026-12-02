@@ -14,6 +14,7 @@ $resellerBalanceForNav = function_exists('getResellerPlatformBalance') ? getRese
         <a href="users.php" class="<?php echo $currentAdminPage === 'users' ? 'active' : ''; ?>">Customers &amp; wallets</a>
         <a href="funding.php" class="<?php echo $currentAdminPage === 'funding' ? 'active' : ''; ?>">Funding</a>
         <a href="orders.php" class="<?php echo $currentAdminPage === 'orders' ? 'active' : ''; ?>">Orders</a>
+        <a href="logspanel.php" class="<?php echo $currentAdminPage === 'logspanel' ? 'active' : ''; ?>">Logspanel</a>
         <a href="reported_orders.php" class="<?php echo $currentAdminPage === 'reported' ? 'active' : ''; ?>">Reported orders</a>
         <a href="../index.php" target="_blank">View store</a>
         <a href="logout.php">Logout</a>

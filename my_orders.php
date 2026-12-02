@@ -1,6 +1,9 @@
 <?php
 require_once __DIR__ . '/init_db.php';
 require_once __DIR__ . '/auth_helpers.php';
+if (is_file(__DIR__ . '/logspanel_helpers.php')) {
+    require_once __DIR__ . '/logspanel_helpers.php';
+}
 requireLogin();
 $user = getCurrentUser();
 $userId = (int) $user['id'];
@@ -35,12 +38,52 @@ require __DIR__ . '/includes/header.php';
         <div class="alert alert-success"><p><?php echo htmlspecialchars($orderSuccessMessage); ?></p></div>
     <?php endif; ?>
 
-    <?php if (empty($orders)): ?>
-        <div class="card orders-empty-card">
-            <p class="text-muted mb-1">You have no orders yet.</p>
-            <p class="mb-0"><a href="index.php" class="btn btn-primary">Browse products</a></p>
+    <?php
+    $lpOrdersData = function_exists('logspanel_orders_for_user') ? logspanel_orders_for_user($userId, 1, 50) : ['items' => []];
+    $lpOrders = $lpOrdersData['items'];
+    ?>
+    <?php if (!empty($lpOrders)): ?>
+        <h2 class="section-title">Logs Marketplace orders</h2>
+        <div class="card table-card orders-card mb-3">
+            <div class="table-responsive">
+                <table class="orders-table">
+                    <thead>
+                        <tr>
+                            <th class="orders-table-date">Date</th>
+                            <th class="orders-table-product">Product</th>
+                            <th class="orders-table-qty">Qty</th>
+                            <th class="orders-table-total">Total</th>
+                            <th class="orders-table-status">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($lpOrders as $o): ?>
+                        <tr>
+                            <td class="orders-table-date"><?php echo htmlspecialchars(date('M j, Y g:i A', strtotime($o['created_at']))); ?></td>
+                            <td class="orders-table-product"><a href="log_order.php?id=<?php echo (int) $o['id']; ?>" class="order-product-link"><?php echo htmlspecialchars($o['product_name']); ?></a></td>
+                            <td class="orders-table-qty"><?php echo (int) $o['qty']; ?></td>
+                            <td class="orders-table-total">₦<?php echo number_format((float) $o['customer_total'], 2); ?></td>
+                            <td class="orders-table-status">
+                                <?php if ($o['status'] === 'completed'): ?>
+                                    <span class="status-badge status-ok">Completed</span>
+                                <?php elseif ($o['status'] === 'pending'): ?>
+                                    <span class="status-badge status-pending">Pending</span>
+                                <?php elseif ($o['status'] === 'rejected'): ?>
+                                    <span class="status-badge status-reported">Rejected</span>
+                                <?php else: ?>
+                                    <span class="status-badge status-reported">Failed</span>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
         </div>
-    <?php else: ?>
+    <?php endif; ?>
+
+    <h2 class="section-title">Store orders</h2>
+    <?php if (empty($orders)): ?>
         <div class="card table-card orders-card">
             <div class="table-responsive">
                 <table class="orders-table">

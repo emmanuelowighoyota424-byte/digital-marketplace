@@ -88,6 +88,12 @@ try {
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     ");
+    if (file_exists(__DIR__ . '/logspanel_schema.php')) {
+        require_once __DIR__ . '/logspanel_schema.php';
+        if (function_exists('logspanel_install_schema')) {
+            logspanel_install_schema($pdo);
+        }
+    }
 } catch (Exception $e) {
     // Log or display in dev only
 }
