@@ -229,7 +229,44 @@ $otherId = (int) $pdo->lastInsertId();
 t_assert(logspanel_get_order_for_user($orderId, $otherId) === null, 'other user cannot read order');
 t_assert(logspanel_get_order_for_user($orderId, $userId) !== null, 'owner can read order');
 
-// 13. API key not leaked into activity logs
+// 13. Poll response without a usable status stays pending (never auto-completes)
+$pdo->prepare('UPDATE wallets SET balance = 10000 WHERE user_id = ?')->execute([$userId]);
+$GLOBALS['mock_responses'] = [
+    ['status' => 200, 'body' => '{"success":true,"data":{"product_ref":"ref-1","name":"Prod One","selling_price":"2500.00","currency":"NGN","available_quantity":33,"min_quantity":1,"max_quantity":100,"purchasable":true}}'],
+    ['status' => 202, 'body' => '{"success":true,"data":{"order_id":"prov-empty","status":"pending","quantity":1,"unit_price":"2500.00","total":"2500.00","currency":"NGN"}}'],
+];
+$token6 = app_request_token();
+$resEmpty = logspanel_place_order($userId, ['product_ref' => 'ref-1', 'quantity' => 1, 'request_token' => $token6]);
+$emptyOrderId = (int) ($resEmpty['order_id'] ?? 0);
+$GLOBALS['mock_responses'] = [
+    ['status' => 200, 'body' => '{"success":true,"data":{"order_id":"prov-empty","quantity":1,"unit_price":"2500.00","total":"2500.00","currency":"NGN"}}'],
+];
+$pollEmpty = logspanel_poll_order($emptyOrderId, true);
+t_assert($pollEmpty['status'] === 'pending', 'empty provider status stays pending');
+$emptyOrder = logspanel_get_order($emptyOrderId);
+t_assert($emptyOrder['status'] === 'pending', 'order not completed without status');
+t_assert(empty($emptyOrder['refunded_at']), 'no refund on empty status');
+
+// 14. Provider 5xx during polling keeps the hold (uncertain, no refund)
+$GLOBALS['mock_responses'] = [
+    ['status' => 200, 'body' => '{"success":true,"data":{"product_ref":"ref-1","name":"Prod One","selling_price":"2500.00","currency":"NGN","available_quantity":33,"min_quantity":1,"max_quantity":100,"purchasable":true}}'],
+    ['status' => 202, 'body' => '{"success":true,"data":{"order_id":"prov-500","status":"pending","quantity":1,"unit_price":"2500.00","total":"2500.00","currency":"NGN"}}'],
+];
+$token7 = app_request_token();
+$res500 = logspanel_place_order($userId, ['product_ref' => 'ref-1', 'quantity' => 1, 'request_token' => $token7]);
+$order500Id = (int) ($res500['order_id'] ?? 0);
+$GLOBALS['mock_responses'] = [
+    ['status' => 500, 'body' => '{"success":false,"status":500,"message":"boom","code":"SERVER_ERROR"}'],
+    ['status' => 500, 'body' => '{"success":false,"status":500,"message":"boom","code":"SERVER_ERROR"}'],
+    ['status' => 500, 'body' => '{"success":false,"status":500,"message":"boom","code":"SERVER_ERROR"}'],
+];
+$poll500 = logspanel_poll_order($order500Id, true);
+t_assert($poll500['status'] === 'pending', '5xx poll stays pending');
+$order500 = logspanel_get_order($order500Id);
+t_assert($order500['status'] === 'pending', 'order not refunded on 5xx');
+t_assert(empty($order500['refunded_at']), 'no refund on 5xx poll');
+
+// 15. API key not leaked into activity logs
 $pdo->exec('DELETE FROM api_activity_logs');
 $GLOBALS['mock_responses'] = [
     ['status' => 401, 'body' => '{"success":false,"status":401,"message":"bad key ' . LOGSPANEL_API_KEY . '","code":"UNAUTHENTICATED"}'],

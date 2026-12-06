@@ -1171,9 +1171,14 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
                     logspanel_mark_order_pending($orderId, $data, 'poll-pending');
                     return ['status' => 'pending', 'changed' => false];
                 }
-                if ($providerStatus === 'completed' || $providerStatus === '') {
+                if ($providerStatus === 'completed') {
                     logspanel_complete_order($orderId, $data);
                     return ['status' => 'completed', 'changed' => true];
+                }
+                if ($providerStatus === '') {
+                    // HTTP 200 without a usable status must not be treated as delivered.
+                    logspanel_mark_order_pending($orderId, $data, 'poll-missing-status');
+                    return ['status' => 'pending', 'changed' => false];
                 }
                 if ($providerStatus === 'rejected' || $providerStatus === 'failed') {
                     logspanel_refund_order($orderId, $providerStatus, 'LOG_PURCHASE_' . strtoupper($providerStatus), 'Provider reported order ' . $providerStatus . '.');
@@ -1188,7 +1193,8 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
                         ->execute(['LOG_ORDER_NOT_FOUND', 'Provider has no record of this order.', $orderId]);
                     return ['status' => 'pending', 'changed' => false];
                 }
-                if ($e->isTransportFailure() || $e->httpStatus === 503 || $e->httpStatus === 429) {
+                // 5xx / 429 / transport failures leave the outcome uncertain: keep the hold and retry.
+                if ($e->isTransportFailure() || $e->httpStatus >= 500 || $e->httpStatus === 429) {
                     $pdo->prepare('UPDATE logspanel_orders SET last_checked_at = datetime("now"), next_check_at = datetime("now", "+30 seconds"), error_code = ?, error_message = ?, updated_at = datetime("now") WHERE id = ?')
                         ->execute([$e->apiCode, $e->getMessage(), $orderId]);
                     return ['status' => 'pending', 'changed' => false];
