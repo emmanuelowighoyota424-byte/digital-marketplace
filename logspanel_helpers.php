@@ -1138,9 +1138,11 @@ function logspanel_orders_for_user(int $userId, int $page = 1, int $perPage = 15
  * Failed polls that leave the order pending also report an `error` code so a scheduled
  * worker can exit non-zero instead of silently retrying forever.
  *
+ * @param bool $allowExtraReplay Let an administrator retry past the 3-replay cap. Replays still
+ *                               reuse the stored idempotency key, so no second purchase is made.
  * @return array{status:string,changed:bool,error?:string}
  */
-function logspanel_poll_order(int $orderId, bool $force = false): array
+function logspanel_poll_order(int $orderId, bool $force = false, bool $allowExtraReplay = false): array
 {
     $pdo = getDb();
     if (!$pdo) {
@@ -1211,7 +1213,10 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
         $retrySt = $pdo->prepare('SELECT COUNT(*) FROM logspanel_reconciliation WHERE order_id = ? AND action = "replay"');
         $retrySt->execute([$orderId]);
         $attempts = (int) $retrySt->fetchColumn();
-        if ($attempts >= 3) {
+        // Release the read lock: the completion path opens its own connection and would
+        // otherwise block at COMMIT behind this unfinished statement.
+        $retrySt->closeCursor();
+        if (!$allowExtraReplay && $attempts >= 3) {
             $pdo->prepare('UPDATE logspanel_orders SET last_checked_at = datetime("now"), next_check_at = datetime("now", "+1 hour"), error_code = ?, error_message = ?, updated_at = datetime("now") WHERE id = ?')
                 ->execute(['RECONCILE_REVIEW', 'Order still unconfirmed after replays; manual review needed.', $orderId]);
             return ['status' => 'pending', 'changed' => false, 'error' => 'RECONCILE_REVIEW'];
@@ -1299,6 +1304,205 @@ function logspanel_reconcile_pending(int $limit = 10): array
         'failed' => $run['failed'],
         'still_pending' => $run['still_pending'],
     ];
+}
+
+// ------------------------------------------------------- admin order actions
+
+/**
+ * Close the open reconciliation rows of an order after a human decision.
+ * Pass $pdo when called inside an open transaction: getDb() opens a new connection,
+ * which would block on this one's write lock.
+ */
+function logspanel_resolve_reconciliation(int $orderId, string $note, ?PDO $pdo = null): void
+{
+    if ($pdo === null) {
+        $pdo = getDb();
+    }
+    if (!$pdo) {
+        return;
+    }
+    $pdo->prepare('
+        UPDATE logspanel_reconciliation
+        SET status = "resolved", resolved_at = datetime("now"),
+            note = CASE WHEN note IS NULL OR note = "" THEN ? ELSE note || " | " || ? END
+        WHERE order_id = ? AND status = "pending"
+    ')->execute([$note, $note, $orderId]);
+}
+
+/**
+ * Admin: re-poll a stuck order now, even after the 3-replay cap.
+ * Only the stored idempotency key is replayed, so this can never create a second purchase.
+ *
+ * @return array{ok:bool,status:string,message:string}
+ */
+function logspanel_admin_retry_order(int $orderId, string $actor = ''): array
+{
+    $order = logspanel_get_order($orderId);
+    if (!$order) {
+        return ['ok' => false, 'status' => 'missing', 'message' => 'Order #' . $orderId . ' does not exist.'];
+    }
+    if ($order['status'] !== 'pending') {
+        return ['ok' => false, 'status' => (string) $order['status'], 'message' => 'Only pending orders can be retried; order #' . $orderId . ' is ' . $order['status'] . '.'];
+    }
+    if (!logspanel_is_configured()) {
+        return ['ok' => false, 'status' => 'pending', 'message' => 'No Logspanel API key is configured, so order #' . $orderId . ' cannot be polled.'];
+    }
+
+    $pdo = getDb();
+    $note = 'Manual retry from admin' . ($actor !== '' ? ' (' . $actor . ')' : '') . '.';
+    if ($pdo) {
+        $pdo->prepare('
+            INSERT INTO logspanel_reconciliation
+                (order_id, provider_order_id, action, expected_provider_cost, customer_charge, note, status, resolved_at)
+            VALUES (?, ?, "manual_retry", ?, ?, ?, "resolved", datetime("now"))
+        ')->execute([
+            $orderId,
+            $order['provider_order_id'],
+            (float) $order['provider_cost'],
+            (float) $order['customer_total'],
+            $note,
+        ]);
+    }
+
+    $poll = logspanel_poll_order($orderId, true, true);
+    $status = (string) ($poll['status'] ?? 'pending');
+    if ($status === 'completed') {
+        return ['ok' => true, 'status' => 'completed', 'message' => 'Order #' . $orderId . ' is now completed and the delivery was stored.'];
+    }
+    if ($status === 'rejected' || $status === 'failed') {
+        return ['ok' => true, 'status' => $status, 'message' => 'The provider reported this order as ' . $status . '; the customer was refunded.'];
+    }
+    if (!empty($poll['error'])) {
+        $fresh = logspanel_get_order($orderId);
+        $detail = $fresh && !empty($fresh['error_message']) ? (string) $fresh['error_message'] : '';
+        return [
+            'ok' => false,
+            'status' => 'pending',
+            'message' => 'Order #' . $orderId . ' is still unconfirmed: ' . (string) $poll['error'] . ($detail !== '' ? ' — ' . $detail : '') . '.',
+        ];
+    }
+    return ['ok' => true, 'status' => 'pending', 'message' => 'Order #' . $orderId . ' is still pending at the provider; it will be checked again automatically.'];
+}
+
+/**
+ * Admin: close a stuck pending order by hand as completed, without calling the provider or moving money.
+ * Use when the provider dashboard confirms the purchase was settled. Optionally stores delivery details.
+ *
+ * @return array{ok:bool,status:string,message:string}
+ */
+function logspanel_admin_resolve_order(int $orderId, string $note = '', string $delivery = '', string $actor = ''): array
+{
+    $order = logspanel_get_order($orderId);
+    if (!$order) {
+        return ['ok' => false, 'status' => 'missing', 'message' => 'Order #' . $orderId . ' does not exist.'];
+    }
+    if ($order['status'] !== 'pending') {
+        return ['ok' => false, 'status' => (string) $order['status'], 'message' => 'Only pending orders can be marked resolved; order #' . $orderId . ' is ' . $order['status'] . '.'];
+    }
+    $pdo = getDb();
+    if (!$pdo) {
+        return ['ok' => false, 'status' => 'error', 'message' => 'No database connection.'];
+    }
+
+    $note = trim($note);
+    $delivery = trim($delivery);
+    $resolution = 'Resolved manually from admin' . ($actor !== '' ? ' (' . $actor . ')' : '') . ($note !== '' ? ': ' . $note : '.');
+    $itemsJson = null;
+    if ($delivery !== '') {
+        $encoded = json_encode([['serial' => null, 'details' => $delivery, 'video' => null]], JSON_UNESCAPED_SLASHES);
+        $itemsJson = $encoded !== false ? $encoded : null;
+    }
+
+    try {
+        logspanel_tx_begin($pdo);
+        $pdo->prepare('
+            UPDATE logspanel_orders SET
+                status = "completed", provider_status = "manual", next_check_at = NULL,
+                last_checked_at = datetime("now"), items_json = COALESCE(?, items_json),
+                error_code = "MANUAL_RESOLVE", error_message = ?, updated_at = datetime("now")
+            WHERE id = ? AND status = "pending"
+        ')->execute([$itemsJson, $resolution, $orderId]);
+        if ($delivery !== '') {
+            $pdo->prepare('DELETE FROM logspanel_delivery_items WHERE order_id = ?')->execute([$orderId]);
+            $pdo->prepare('INSERT INTO logspanel_delivery_items (order_id, user_id, serial, details, video) VALUES (?, ?, NULL, ?, NULL)')
+                ->execute([$orderId, (int) $order['user_id'], $delivery]);
+        }
+        logspanel_resolve_reconciliation($orderId, $resolution, $pdo);
+        $pdo->prepare('
+            INSERT INTO logspanel_reconciliation
+                (order_id, provider_order_id, action, expected_provider_cost, recorded_provider_cost, customer_charge, note, status, resolved_at)
+            VALUES (?, ?, "manual_resolve", ?, NULL, ?, ?, "resolved", datetime("now"))
+        ')->execute([
+            $orderId,
+            $order['provider_order_id'],
+            (float) $order['provider_cost'],
+            (float) $order['customer_total'],
+            $resolution,
+        ]);
+        logspanel_tx_commit($pdo);
+    } catch (Exception $e) {
+        logspanel_tx_rollback($pdo);
+        return ['ok' => false, 'status' => 'error', 'message' => 'Could not mark order #' . $orderId . ' resolved: ' . $e->getMessage()];
+    }
+
+    return [
+        'ok' => true,
+        'status' => 'completed',
+        'message' => 'Order #' . $orderId . ' marked resolved.' . ($delivery !== '' ? ' Delivery details saved for the customer.' : ' No delivery details were stored, so the customer sees no items.'),
+    ];
+}
+
+/**
+ * Admin: refund a stuck order's customer charge and close it as failed.
+ * idempotent — an order that is already refunded, or completed, is refused by logspanel_refund_order().
+ *
+ * @return array{ok:bool,status:string,message:string}
+ */
+function logspanel_admin_refund_order(int $orderId, string $reason = '', string $actor = ''): array
+{
+    $order = logspanel_get_order($orderId);
+    if (!$order) {
+        return ['ok' => false, 'status' => 'missing', 'message' => 'Order #' . $orderId . ' does not exist.'];
+    }
+    if ($order['status'] === 'completed') {
+        return ['ok' => false, 'status' => 'completed', 'message' => 'Order #' . $orderId . ' is completed; it cannot be refunded from this screen.'];
+    }
+    if (!empty($order['refunded_at'])) {
+        return ['ok' => false, 'status' => (string) $order['status'], 'message' => 'Order #' . $orderId . ' was already refunded.'];
+    }
+
+    $reason = trim($reason);
+    $text = 'Refunded manually from admin' . ($actor !== '' ? ' (' . $actor . ')' : '') . ($reason !== '' ? ': ' . $reason : '.');
+    if (!logspanel_refund_order($orderId, 'failed', 'ADMIN_REFUND', $text)) {
+        return ['ok' => false, 'status' => (string) $order['status'], 'message' => 'Could not refund order #' . $orderId . '. It may have changed since the page loaded.'];
+    }
+    logspanel_resolve_reconciliation($orderId, $text);
+
+    return [
+        'ok' => true,
+        'status' => 'failed',
+        'message' => 'Order #' . $orderId . ' refunded; the customer charge of ' . number_format((float) $order['customer_total'], 2) . ' was returned to their wallet.',
+    ];
+}
+
+/** Pending orders with their replay count, newest first, for the admin attention list. */
+function logspanel_pending_orders(int $limit = 50): array
+{
+    $pdo = getDb();
+    if (!$pdo) {
+        return [];
+    }
+    $st = $pdo->prepare('
+        SELECT o.*, u.email AS user_email, u.name AS user_name,
+            (SELECT COUNT(*) FROM logspanel_reconciliation r WHERE r.order_id = o.id AND r.action = "replay") AS replay_count
+        FROM logspanel_orders o
+        LEFT JOIN users u ON u.id = o.user_id
+        WHERE o.status = "pending"
+        ORDER BY o.id DESC LIMIT ?
+    ');
+    $st->bindValue(1, max(1, min(200, $limit)), PDO::PARAM_INT);
+    $st->execute();
+    return $st->fetchAll(PDO::FETCH_ASSOC);
 }
 
 // ----------------------------------------------------------------- admin data

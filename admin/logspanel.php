@@ -15,6 +15,9 @@ if (!in_array($tab, ['api', 'catalog', 'transactions', 'monitoring'], true)) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     app_require_csrf();
     $section = (string) ($_POST['section'] ?? '');
+    if (isset($_POST['tab']) && in_array($_POST['tab'], ['api', 'catalog', 'transactions', 'monitoring'], true)) {
+        $tab = (string) $_POST['tab'];
+    }
     if (!$isAdmin) {
         $message = 'Only full administrators can change Logspanel settings.';
         $messageType = 'error';
@@ -95,7 +98,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $message = 'Order #' . $orderId . ' refreshed.';
             $messageType = 'success';
         }
+    } elseif ($section === 'retry_order') {
+        $orderId = (int) ($_POST['order_id'] ?? 0);
+        $result = logspanel_admin_retry_order($orderId, adminActorLabel());
+        $message = $result['message'];
+        $messageType = $result['ok'] ? 'success' : 'error';
+    } elseif ($section === 'resolve_order') {
+        $orderId = (int) ($_POST['order_id'] ?? 0);
+        $result = logspanel_admin_resolve_order(
+            $orderId,
+            (string) ($_POST['admin_note'] ?? ''),
+            (string) ($_POST['delivery'] ?? ''),
+            adminActorLabel()
+        );
+        $message = $result['message'];
+        $messageType = $result['ok'] ? 'success' : 'error';
+    } elseif ($section === 'refund_order') {
+        $orderId = (int) ($_POST['order_id'] ?? 0);
+        $result = logspanel_admin_refund_order($orderId, (string) ($_POST['admin_note'] ?? ''), adminActorLabel());
+        $message = $result['message'];
+        $messageType = $result['ok'] ? 'success' : 'error';
     }
+}
+
+/** Who to record against manual order actions in the reconciliation queue. */
+function adminActorLabel(): string
+{
+    $email = isset($_SESSION['admin_email']) ? trim((string) $_SESSION['admin_email']) : '';
+    if ($email !== '') {
+        return $email;
+    }
+    return isAdminRole() ? 'admin' : 'reseller';
 }
 
 $counts = logspanel_catalog_counts();
@@ -219,6 +252,83 @@ require __DIR__ . '/includes/header.php';
             </div>
         </div>
     <?php elseif ($tab === 'transactions'): ?>
+        <?php $pendingOrders = logspanel_pending_orders(50); ?>
+        <div class="admin-card">
+            <h2 style="margin-top:0;">Pending orders (<?php echo count($pendingOrders); ?>)</h2>
+            <p class="admin-card-desc">
+                Orders still waiting on the provider, including any that reached the 3-replay cap and need review.
+                <strong>Retry poll</strong> re-polls now and replays only the stored idempotency key, so it can never create a second purchase.
+                <strong>Mark resolved</strong> closes an order you confirmed with the provider by hand (no API call, no money moves).
+                <strong>Refund</strong> returns the customer's charge to their wallet. Every action is recorded in the reconciliation queue below.
+            </p>
+            <?php if (empty($pendingOrders)): ?>
+                <p class="text-muted">Nothing is pending right now.</p>
+            <?php else: ?>
+            <div class="admin-table-wrap">
+                <table class="admin-table">
+                    <thead><tr><th>ID</th><th>Customer</th><th>Product</th><th>Provider order</th><th>Last error</th><th>Replays</th><th>Actions</th></tr></thead>
+                    <tbody>
+                        <?php foreach ($pendingOrders as $o): ?>
+                        <tr>
+                            <td><?php echo (int) $o['id']; ?></td>
+                            <td class="small"><?php echo e($o['user_email'] ?: ('#' . $o['user_id'])); ?></td>
+                            <td class="small"><?php echo e($o['product_name']); ?> &times;<?php echo (int) $o['quantity']; ?></td>
+                            <td class="small"><?php echo e($o['provider_order_id'] ?? '—'); ?></td>
+                            <td class="small">
+                                <?php if (!empty($o['error_code'])): ?>
+                                    <code><?php echo e($o['error_code']); ?></code>
+                                    <?php if (!empty($o['error_message'])): ?><br><span class="text-muted"><?php echo e($o['error_message']); ?></span><?php endif; ?>
+                                <?php else: ?>
+                                    —
+                                <?php endif; ?>
+                            </td>
+                            <td><?php echo (int) $o['replay_count']; ?></td>
+                            <td style="min-width:220px;">
+                                <form method="post" style="display:inline;" onsubmit="return confirm('Re-poll order #<?php echo (int) $o['id']; ?> now? This only replays the stored idempotency key.');">
+                                    <?php echo app_csrf_field(); ?>
+                                    <input type="hidden" name="section" value="retry_order">
+                                    <input type="hidden" name="tab" value="transactions">
+                                    <input type="hidden" name="order_id" value="<?php echo (int) $o['id']; ?>">
+                                    <button type="submit" class="btn btn-secondary btn-sm">Retry poll</button>
+                                </form>
+                                <details style="margin-top:6px;">
+                                    <summary class="small">Mark resolved&hellip;</summary>
+                                    <form method="post" style="margin-top:6px;" onsubmit="return confirm('Mark order #<?php echo (int) $o['id']; ?> completed by hand? No provider call is made and no money moves.');">
+                                        <?php echo app_csrf_field(); ?>
+                                        <input type="hidden" name="section" value="resolve_order">
+                                        <input type="hidden" name="tab" value="transactions">
+                                        <input type="hidden" name="order_id" value="<?php echo (int) $o['id']; ?>">
+                                        <div class="form-group">
+                                            <input type="text" name="admin_note" class="form-control" maxlength="500" placeholder="Why (optional)">
+                                        </div>
+                                        <div class="form-group">
+                                            <textarea name="delivery" class="form-control" rows="2" maxlength="2000" placeholder="Delivery details / serials for the customer (optional)"></textarea>
+                                        </div>
+                                        <button type="submit" class="btn btn-primary btn-sm">Mark resolved</button>
+                                    </form>
+                                </details>
+                                <details style="margin-top:6px;">
+                                    <summary class="small">Refund&hellip;</summary>
+                                    <form method="post" style="margin-top:6px;" onsubmit="return confirm('Refund the customer charge of <?php echo number_format((float) $o['customer_total'], 2); ?> to their wallet?');">
+                                        <?php echo app_csrf_field(); ?>
+                                        <input type="hidden" name="section" value="refund_order">
+                                        <input type="hidden" name="tab" value="transactions">
+                                        <input type="hidden" name="order_id" value="<?php echo (int) $o['id']; ?>">
+                                        <div class="form-group">
+                                            <input type="text" name="admin_note" class="form-control" maxlength="500" placeholder="Reason (optional)">
+                                        </div>
+                                        <button type="submit" class="btn btn-outline-danger btn-sm">Refund</button>
+                                    </form>
+                                </details>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+            <?php endif; ?>
+        </div>
+
         <div class="admin-card">
             <h2 style="margin-top:0;">Logspanel orders</h2>
             <p class="admin-card-desc">

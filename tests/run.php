@@ -284,7 +284,65 @@ foreach ($logs as $m) {
 }
 t_assert(!$leaked, 'API key redacted from activity logs');
 
-// 14. Admin stats
+// 16. Admin: mark a stuck pending order resolved by hand
+$pdo->prepare('UPDATE wallets SET balance = 1000 WHERE user_id = ?')->execute([$userId]);
+$resolveRes = logspanel_admin_resolve_order($emptyOrderId, 'Provider dashboard shows delivered', 'MANUAL-SERIAL-1', 'admin@test.com');
+$resolvedOrder = logspanel_get_order($emptyOrderId);
+t_assert($resolveRes['ok'] === true, 'admin resolve succeeds');
+t_assert($resolvedOrder['status'] === 'completed' && $resolvedOrder['provider_status'] === 'manual', 'admin resolve completes order as manual');
+$walletAfterResolve = (float) $pdo->query('SELECT balance FROM wallets WHERE user_id = ' . $userId)->fetchColumn();
+t_assert(abs($walletAfterResolve - 1000) < 0.001, 'admin resolve does not move money');
+$resolvedItems = logspanel_delivery_items($emptyOrderId, $userId);
+t_assert(count($resolvedItems) === 1 && $resolvedItems[0]['details'] === 'MANUAL-SERIAL-1', 'admin resolve stores delivery details');
+$openRecon = (int) $pdo->query('SELECT COUNT(*) FROM logspanel_reconciliation WHERE order_id = ' . $emptyOrderId . ' AND status = "pending"')->fetchColumn();
+t_assert($openRecon === 0, 'admin resolve closes open reconciliation rows');
+t_assert(logspanel_admin_resolve_order($emptyOrderId, '', '', 'admin')['ok'] === false, 'admin resolve refuses non-pending order');
+
+// 17. Admin: refund a stuck order once, crediting the wallet
+$pdo->prepare('UPDATE wallets SET balance = 500 WHERE user_id = ?')->execute([$userId]);
+$refundRes = logspanel_admin_refund_order($order500Id, 'provider lost it', 'admin@test.com');
+$refundedOrder = logspanel_get_order($order500Id);
+$walletAfterRefund = (float) $pdo->query('SELECT balance FROM wallets WHERE user_id = ' . $userId)->fetchColumn();
+t_assert($refundRes['ok'] === true, 'admin refund succeeds');
+t_assert($refundedOrder['status'] === 'failed' && !empty($refundedOrder['refunded_at']), 'admin refund closes order as failed');
+t_assert(abs($walletAfterRefund - (500 + (float) $refundedOrder['customer_total'])) < 0.01, 'admin refund credits the customer wallet');
+t_assert(logspanel_admin_refund_order($order500Id, '', 'admin')['ok'] === false, 'admin refund is not repeatable');
+
+// 18. Admin: retry past the replay cap still replays the stored idempotency key
+$pdo->prepare('UPDATE wallets SET balance = 20000 WHERE user_id = ?')->execute([$userId]);
+$GLOBALS['mock_responses'] = [
+    ['status' => 200, 'body' => '{"success":true,"data":{"product_ref":"ref-1","name":"Prod One","selling_price":"2500.00","currency":"NGN","available_quantity":33,"min_quantity":1,"max_quantity":100,"purchasable":true}}'],
+    ['status' => 202, 'body' => '{"success":true,"data":{"order_id":"prov-retry","status":"pending","quantity":1,"unit_price":"2500.00","total":"2500.00","currency":"NGN"}}'],
+];
+$token8 = app_request_token();
+$resRetryOrder = logspanel_place_order($userId, ['product_ref' => 'ref-1', 'quantity' => 1, 'request_token' => $token8]);
+$retryOrderId = (int) ($resRetryOrder['order_id'] ?? 0);
+$pdo->prepare('UPDATE logspanel_orders SET provider_order_id = NULL, next_check_at = datetime("now", "+1 hour") WHERE id = ?')->execute([$retryOrderId]);
+for ($i = 0; $i < 3; $i++) {
+    $pdo->prepare('INSERT INTO logspanel_reconciliation (order_id, action, note, status) VALUES (?, "replay", ?, "pending")')
+        ->execute([$retryOrderId, 'seeded replay ' . $i]);
+}
+$cappedPoll = logspanel_poll_order($retryOrderId, true);
+t_assert(($cappedPoll['error'] ?? '') === 'RECONCILE_REVIEW', 'replay cap still blocks automatic polling');
+$GLOBALS['mock_responses'] = [
+    ['status' => 201, 'body' => '{"success":true,"data":{"order_id":"prov-retry","status":"completed","quantity":1,"unit_price":"2500.00","total":"2500.00","currency":"NGN","items":[{"serial":"R1","details":"retried","video":null}]}}'],
+];
+$retryRes = logspanel_admin_retry_order($retryOrderId, 'admin@test.com');
+$retriedOrder = logspanel_get_order($retryOrderId);
+t_assert($retryRes['ok'] === true && $retryRes['status'] === 'completed', 'admin retry completes a capped order');
+t_assert($retriedOrder['status'] === 'completed', 'retried order stored completed');
+$lastCall = $GLOBALS['mock_calls'][count($GLOBALS['mock_calls']) - 1];
+$lastPayload = json_decode((string) $lastCall['body'], true);
+t_assert(($lastPayload['idempotency_key'] ?? '') === (string) $retriedOrder['idempotency_key'], 'admin retry replays the stored idempotency key');
+$stillListed = false;
+foreach (logspanel_pending_orders(200) as $pendingRow) {
+    if ((int) $pendingRow['id'] === $retryOrderId) {
+        $stillListed = true;
+    }
+}
+t_assert(!$stillListed, 'completed order leaves the pending list');
+
+// 19. Admin stats
 $adminStats = logspanel_admin_stats();
 t_assert($adminStats['orders'] >= 3, 'admin stats count orders');
 t_assert($adminStats['completed'] >= 1, 'admin stats completed');
