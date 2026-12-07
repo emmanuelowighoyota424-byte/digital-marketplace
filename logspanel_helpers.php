@@ -1135,7 +1135,10 @@ function logspanel_orders_for_user(int $userId, int $page = 1, int $perPage = 15
  * Check one pending order against the provider. Never creates a new purchase unless the
  * original request's outcome is unknown, in which case the same idempotency key is replayed.
  *
- * @return array{status:string,changed:bool}
+ * Failed polls that leave the order pending also report an `error` code so a scheduled
+ * worker can exit non-zero instead of silently retrying forever.
+ *
+ * @return array{status:string,changed:bool,error?:string}
  */
 function logspanel_poll_order(int $orderId, bool $force = false): array
 {
@@ -1158,7 +1161,7 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
     }
     $client = logspanel_client();
     if (!$client->isConfigured()) {
-        return ['status' => 'pending', 'changed' => false];
+        return ['status' => 'pending', 'changed' => false, 'error' => 'NOT_CONFIGURED'];
     }
 
     try {
@@ -1178,26 +1181,26 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
                 if ($providerStatus === '') {
                     // HTTP 200 without a usable status must not be treated as delivered.
                     logspanel_mark_order_pending($orderId, $data, 'poll-missing-status');
-                    return ['status' => 'pending', 'changed' => false];
+                    return ['status' => 'pending', 'changed' => false, 'error' => 'PROVIDER_STATUS_MISSING'];
                 }
                 if ($providerStatus === 'rejected' || $providerStatus === 'failed') {
                     logspanel_refund_order($orderId, $providerStatus, 'LOG_PURCHASE_' . strtoupper($providerStatus), 'Provider reported order ' . $providerStatus . '.');
                     return ['status' => $providerStatus, 'changed' => true];
                 }
                 logspanel_mark_order_pending($orderId, $data, 'poll-unknown-status');
-                return ['status' => 'pending', 'changed' => false];
+                return ['status' => 'pending', 'changed' => false, 'error' => 'PROVIDER_STATUS_UNKNOWN'];
             } catch (LogspanelApiException $e) {
                 if ($e->apiCode === 'LOG_ORDER_NOT_FOUND') {
                     // A reserved order that the provider does not know about: queue for review, no refund.
                     $pdo->prepare('UPDATE logspanel_orders SET last_checked_at = datetime("now"), next_check_at = datetime("now", "+5 minutes"), error_code = ?, error_message = ?, updated_at = datetime("now") WHERE id = ?')
                         ->execute(['LOG_ORDER_NOT_FOUND', 'Provider has no record of this order.', $orderId]);
-                    return ['status' => 'pending', 'changed' => false];
+                    return ['status' => 'pending', 'changed' => false, 'error' => 'LOG_ORDER_NOT_FOUND'];
                 }
                 // 5xx / 429 / transport failures leave the outcome uncertain: keep the hold and retry.
                 if ($e->isTransportFailure() || $e->httpStatus >= 500 || $e->httpStatus === 429) {
                     $pdo->prepare('UPDATE logspanel_orders SET last_checked_at = datetime("now"), next_check_at = datetime("now", "+30 seconds"), error_code = ?, error_message = ?, updated_at = datetime("now") WHERE id = ?')
                         ->execute([$e->apiCode, $e->getMessage(), $orderId]);
-                    return ['status' => 'pending', 'changed' => false];
+                    return ['status' => 'pending', 'changed' => false, 'error' => $e->apiCode !== '' ? $e->apiCode : 'TRANSPORT_ERROR'];
                 }
                 logspanel_refund_order($orderId, 'rejected', $e->apiCode, $e->getMessage());
                 return ['status' => 'rejected', 'changed' => true];
@@ -1211,7 +1214,7 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
         if ($attempts >= 3) {
             $pdo->prepare('UPDATE logspanel_orders SET last_checked_at = datetime("now"), next_check_at = datetime("now", "+1 hour"), error_code = ?, error_message = ?, updated_at = datetime("now") WHERE id = ?')
                 ->execute(['RECONCILE_REVIEW', 'Order still unconfirmed after replays; manual review needed.', $orderId]);
-            return ['status' => 'pending', 'changed' => false];
+            return ['status' => 'pending', 'changed' => false, 'error' => 'RECONCILE_REVIEW'];
         }
         $pdo->prepare('INSERT INTO logspanel_reconciliation (order_id, action, expected_provider_cost, customer_charge, note, status) VALUES (?, "replay", ?, ?, ?, "pending")')
             ->execute([$orderId, (float) $order['provider_cost'], (float) $order['customer_total'], 'Replaying original idempotency key.']);
@@ -1234,7 +1237,7 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
         if ($e->apiCode === 'IDEMPOTENCY_KEY_REUSED') {
             $pdo->prepare('UPDATE logspanel_orders SET last_checked_at = datetime("now"), next_check_at = datetime("now", "+1 hour"), error_code = ?, error_message = ?, updated_at = datetime("now") WHERE id = ?')
                 ->execute([$e->apiCode, $e->getMessage(), $orderId]);
-            return ['status' => 'pending', 'changed' => false];
+            return ['status' => 'pending', 'changed' => false, 'error' => $e->apiCode !== '' ? $e->apiCode : 'IDEMPOTENCY_KEY_REUSED'];
         }
         return logspanel_handle_purchase_failure($orderId, $e)['status'] === 'pending'
             ? ['status' => 'pending', 'changed' => false]
@@ -1242,11 +1245,15 @@ function logspanel_poll_order(int $orderId, bool $force = false): array
     }
 }
 
-/** Reconcile pending orders that are due, bounded per run. */
-function logspanel_reconcile_pending(int $limit = 10): array
+/**
+ * Reconcile pending orders that are due, bounded per run.
+ *
+ * @return array{due:int,checked:int,completed:int,failed:int,still_pending:int,errors:array<int,array{order_id:int,code:string,message:string}>}
+ */
+function logspanel_reconcile_run(int $limit = 25): array
 {
     $pdo = getDb();
-    $result = ['checked' => 0, 'completed' => 0, 'failed' => 0, 'still_pending' => 0];
+    $result = ['due' => 0, 'checked' => 0, 'completed' => 0, 'failed' => 0, 'still_pending' => 0, 'errors' => []];
     if (!$pdo) {
         return $result;
     }
@@ -1258,8 +1265,10 @@ function logspanel_reconcile_pending(int $limit = 10): array
     $st->bindValue(1, max(1, min(50, $limit)), PDO::PARAM_INT);
     $st->execute();
     $ids = $st->fetchAll(PDO::FETCH_COLUMN);
+    $result['due'] = count($ids);
     foreach ($ids as $id) {
-        $poll = logspanel_poll_order((int) $id);
+        $orderId = (int) $id;
+        $poll = logspanel_poll_order($orderId);
         $result['checked']++;
         if ($poll['status'] === 'completed') {
             $result['completed']++;
@@ -1268,8 +1277,28 @@ function logspanel_reconcile_pending(int $limit = 10): array
         } else {
             $result['failed']++;
         }
+        if (!empty($poll['error'])) {
+            $order = logspanel_get_order($orderId);
+            $result['errors'][] = [
+                'order_id' => $orderId,
+                'code' => (string) $poll['error'],
+                'message' => (string) (($order['error_message'] ?? '') !== '' ? $order['error_message'] : ''),
+            ];
+        }
     }
     return $result;
+}
+
+/** Reconcile pending orders that are due, bounded per run. */
+function logspanel_reconcile_pending(int $limit = 10): array
+{
+    $run = logspanel_reconcile_run($limit);
+    return [
+        'checked' => $run['checked'],
+        'completed' => $run['completed'],
+        'failed' => $run['failed'],
+        'still_pending' => $run['still_pending'],
+    ];
 }
 
 // ----------------------------------------------------------------- admin data

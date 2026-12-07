@@ -39,6 +39,35 @@ END-USER FEATURES (optional)
 - They can fund their wallet via SprintPay (configure in Admin or config.php and your callback URL).
 - Purchases can deduct from their local wallet; the mini-site calls the platform Reseller API to place orders.
 
+SCHEDULED RECONCILIATION (recommended)
+- Pending Logspanel purchases are only confirmed when an order page or the admin panel is loaded. Run the worker
+  so they are reconciled even when no one visits the store:
+
+    */5 * * * * cd /path/to/site && /usr/bin/php bin/logspanel_reconcile.php --limit=25 >> /var/log/logspanel-reconcile.log 2>&1
+
+  (Add MAILTO=you@example.com above the line, or append "|| /usr/bin/mail -s 'Logspanel reconcile failed' you@example.com",
+  to be alerted when it fails.)
+- It checks only orders whose next_check_at is due, at most --limit per run (default 25, maximum 50), and takes a
+  lock file so overlapping runs skip instead of double-polling. Running it every minute is safe; every 5 minutes is typical.
+- Exit codes: 0 = every due order is completed, refunded, or still legitimately pending at the provider;
+  1 = at least one order could not be confirmed (API/transport error, unusable provider status, provider has no
+  record, or the order reached the 3-replay cap and needs manual review in Admin -> Logspanel);
+  3 = configuration problem (no config.php, no database, or no API key) — nothing was polled.
+- It never places a new purchase except by replaying an order's stored idempotency key, and never refunds an
+  order whose provider outcome is unknown. The API key is never printed.
+- Same job as a systemd timer (e.g. /etc/systemd/system/logspanel-reconcile.service + .timer):
+
+    [Service]
+    Type=oneshot
+    WorkingDirectory=/path/to/site
+    ExecStart=/usr/bin/php bin/logspanel_reconcile.php --limit=25
+
+    [Timer]
+    OnBootSec=2min
+    OnUnitActiveSec=5min
+
+- Manual run: php bin/logspanel_reconcile.php --help
+
 API ENDPOINTS USED
 - GET {API_BASE_URL}/api/reseller/products (header: X-Api-Key)
 - POST {API_BASE_URL}/api/reseller/order (header: X-Api-Key, body: product_id, qty)
